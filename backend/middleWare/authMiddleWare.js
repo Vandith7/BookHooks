@@ -10,25 +10,27 @@ const authenticateToken = (req, res, next) => {
         return res.status(401).send({ status: 'Error', data: 'Token is required.' });
     }
 
-    jwt.verify(token, process.env.JWT_SECRET_KEY, async (err, user) => {
+    jwt.verify(token, process.env.JWT_SECRET_KEY, { algorithms: ['HS256'] }, async (err, user) => {
         if (err) {
             if (err.name === 'TokenExpiredError') {
-                // Specific error for expired token
                 return res.status(401).json({ status: 'Error', data: 'Token has expired. Please log in again.' });
-            } else if (err.name === 'JsonWebTokenError') {
-                // General JWT error (e.g., malformed token)
-                return res.status(401).json({ status: 'Error', data: 'Invalid token. Please log in again.' });
             }
+            // Any other verification failure (malformed, bad signature, ...)
+            return res.status(401).json({ status: 'Error', data: 'Invalid token. Please log in again.' });
         }
 
         try {
             // Optionally, you can fetch user from the database to get more details
+            if (typeof user.email !== 'string' || typeof user.userName !== 'string') {
+                return res.status(401).json({ status: 'Error', data: 'Invalid token. Please log in again.' });
+            }
             const currentUser = await User.findOne({
-                $or: [{ email: user.email }, { userName: user.userName }]
+                email: user.email,
+                userName: user.userName
             });
 
             if (!currentUser) {
-                return res.status(404).send({ status: 'Error', data: 'User not found.' });
+                return res.status(401).send({ status: 'Error', data: 'Invalid token. Please log in again.' });
             }
 
             req.userId = currentUser._id; // Attach userId to the request object

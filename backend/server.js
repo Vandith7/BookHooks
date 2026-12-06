@@ -16,6 +16,8 @@ const Fuse = require('fuse.js');
 const http = require("http");
 const { Server } = require("socket.io");
 const Chat = require("./Schema/ChatDetails");
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
 
 require('dotenv').config();
 
@@ -25,14 +27,46 @@ const apiKey = process.env.CLOUDINARY_API_KEY;
 const apiSecret = process.env.CLOUDINARY_API_SECRET;
 const jwt_secret_key = process.env.JWT_SECRET_KEY;
 
+if (!jwt_secret_key || jwt_secret_key.length < 32) {
+    throw new Error('JWT_SECRET_KEY must be set to a random value of at least 32 characters.');
+}
+
+// The mobile app does not need CORS. Browsers are only allowed from origins
+// explicitly listed in ALLOWED_ORIGINS (comma separated); default is none.
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map(o => o.trim()).filter(Boolean);
+
+app.disable('x-powered-by');
+app.use(helmet());
 app.use(cors({
     methods: ["POST", "GET", "DELETE"],
-    credentials: true,
-    origin: '*'
+    origin: allowedOrigins
 }));
 
 app.use(express.json({ limit: '10mb' })); // Increase limit as needed
 app.use(express.urlencoded({ limit: '10mb', extended: true }));
+
+const authLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { status: 'Error', data: 'Too many attempts. Please try again later.' }
+});
+
+// ---- validation helpers ----
+const isObjectId = (v) => typeof v === 'string' && /^[a-f\d]{24}$/i.test(v);
+const asString = (v) => (typeof v === 'string' ? v : '');
+const IMAGE_DATA_URI = /^data:image\/(jpeg|jpg|png|webp|gif);base64,([A-Za-z0-9+/=]+)$/;
+const parseImageDataUri = (value) => {
+    const match = typeof value === 'string' ? IMAGE_DATA_URI.exec(value) : null;
+    return match ? { format: match[1], data: match[2] } : null;
+};
+const DUMMY_HASH = bcrypt.hashSync('dummy-password-for-timing', 10);
+const publicUser = (user) => {
+    const obj = typeof user.toObject === 'function' ? user.toObject() : { ...user };
+    delete obj.password;
+    return obj;
+};
 
 // app.listen(5001, '0.0.0.0', () => {
 //     console.log("Node js server started on port 5001");
@@ -55,20 +89,23 @@ cloudinary.config({
     api_secret: apiSecret
 });
 
-app.post('/register', async (req, res) => {
-    const { firstName, lastName, userName, email, contactNumber, bio, password, profileImage } = req.body;
+app.post('/register', authLimiter, async (req, res) => {
+    const { profileImage } = req.body;
 
-    // Trim the input values
-    const trimmedFirstName = firstName.trim();
-    const trimmedLastName = lastName.trim();
-    const trimmedUserName = userName.trim();
-    const trimmedEmail = email.trim();
-    const trimmedContactNumber = contactNumber.trim();
-    const trimmedPassword = password.trim();
-    const trimmedBio = bio.trim();
+    // Only accept plain strings (prevents NoSQL operator injection and crashes)
+    const trimmedFirstName = asString(req.body.firstName).trim();
+    const trimmedLastName = asString(req.body.lastName).trim();
+    const trimmedUserName = asString(req.body.userName).trim();
+    const trimmedEmail = asString(req.body.email).trim();
+    const trimmedContactNumber = asString(req.body.contactNumber).trim();
+    const trimmedPassword = asString(req.body.password).trim();
+    const trimmedBio = asString(req.body.bio).trim();
 
-    if (!userName || !email || !contactNumber) {
+    if (!trimmedUserName || !trimmedEmail || !trimmedContactNumber) {
         return res.status(400).send({ status: 'Error', data: 'UserName, Email, and Contact Number are required.' });
+    }
+    if (trimmedPassword.length < 8 || trimmedPassword.length > 72) {
+        return res.status(400).send({ status: 'Error', data: 'Password must be between 8 and 72 characters.' });
     }
 
     try {
@@ -90,10 +127,12 @@ app.post('/register', async (req, res) => {
 
         let uploadResponse = null;
         if (profileImage) {
-            const base64Data = profileImage.split(';base64,').pop();
-            const imgFormat = profileImage.split(';')[0].split('/')[1];
+            const image = parseImageDataUri(profileImage);
+            if (!image) {
+                return res.status(400).send({ status: 'Error', data: 'Invalid profile image.' });
+            }
 
-            uploadResponse = await cloudinary.uploader.upload(`data:image/${imgFormat};base64,${base64Data}`, {
+            uploadResponse = await cloudinary.uploader.upload(`data:image/${image.format};base64,${image.data}`, {
                 folder: "user_profiles",
                 resource_type: "image"
             });
@@ -121,28 +160,27 @@ app.post('/register', async (req, res) => {
 });
 
 app.post('/edit-profile', authenticateToken, async (req, res) => {
-    const { firstName, lastName, userName, email, contactNumber, bio, profileImage } = req.body;
+    const { profileImage } = req.body;
     const userId = req.userId
-    // Trim input values
-    const trimmedFirstName = firstName ? firstName.trim() : undefined;
-    const trimmedLastName = lastName ? lastName.trim() : undefined;
-    const trimmedUserName = userName ? userName.trim() : undefined;
-    const trimmedEmail = email ? email.trim() : undefined;
-    const trimmedContactNumber = contactNumber ? contactNumber.trim() : undefined;
-    const trimmedBio = bio ? bio.trim() : undefined;
+    // Trim input values (strings only)
+    const optionalString = (v) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+    const trimmedFirstName = optionalString(req.body.firstName);
+    const trimmedLastName = optionalString(req.body.lastName);
+    const trimmedUserName = optionalString(req.body.userName);
+    const trimmedEmail = optionalString(req.body.email);
+    const trimmedContactNumber = optionalString(req.body.contactNumber);
+    const trimmedBio = optionalString(req.body.bio);
 
     if (!userId) {
         return res.status(400).send({ status: 'Error', data: 'UserId is required.' });
     }
 
     try {
-        const existingUser = await User.findOne({
-            $or: [
-                { email: trimmedEmail, _id: { $ne: userId } },
-                { userName: trimmedUserName, _id: { $ne: userId } },
-                { contactNumber: trimmedContactNumber, _id: { $ne: userId } }
-            ]
-        });
+        const conflicts = [];
+        if (trimmedEmail) conflicts.push({ email: trimmedEmail, _id: { $ne: userId } });
+        if (trimmedUserName) conflicts.push({ userName: trimmedUserName, _id: { $ne: userId } });
+        if (trimmedContactNumber) conflicts.push({ contactNumber: trimmedContactNumber, _id: { $ne: userId } });
+        const existingUser = conflicts.length ? await User.findOne({ $or: conflicts }) : null;
 
         if (existingUser) {
             if (existingUser.email === trimmedEmail) {
@@ -158,10 +196,12 @@ app.post('/edit-profile', authenticateToken, async (req, res) => {
 
         let uploadResponse = null;
         if (profileImage) {
-            const base64Data = profileImage.split(';base64,').pop();
-            const imgFormat = profileImage.split(';')[0].split('/')[1];
+            const image = parseImageDataUri(profileImage);
+            if (!image) {
+                return res.status(400).send({ status: 'Error', data: 'Invalid profile image.' });
+            }
 
-            uploadResponse = await cloudinary.uploader.upload(`data:image/${imgFormat};base64,${base64Data}`, {
+            uploadResponse = await cloudinary.uploader.upload(`data:image/${image.format};base64,${image.data}`, {
                 folder: "user_profiles",
                 resource_type: "image"
             });
@@ -186,7 +226,7 @@ app.post('/edit-profile', authenticateToken, async (req, res) => {
             return res.status(404).send({ status: 'Error', data: 'User not found' });
         }
 
-        res.status(200).send({ status: 'Success', data: 'User profile updated', user: updatedUser });
+        res.status(200).send({ status: 'Success', data: 'User profile updated', user: publicUser(updatedUser) });
     } catch (error) {
         console.error("Profile update error:", error);
         res.status(500).send({ status: 'Error', data: 'Internal server error' });
@@ -194,10 +234,9 @@ app.post('/edit-profile', authenticateToken, async (req, res) => {
 });
 
 
-app.post('/login', async (req, res) => {
-    const { loginId, password } = req.body;
-    const trimmedLoginId = loginId.trim();
-    const trimmedPassword = password.trim();
+app.post('/login', authLimiter, async (req, res) => {
+    const trimmedLoginId = asString(req.body.loginId).trim();
+    const trimmedPassword = asString(req.body.password).trim();
 
     if (!trimmedLoginId || !trimmedPassword) {
         return res.status(200).send({ status: 'Error', data: 'Login ID and Password are required.' });
@@ -209,18 +248,20 @@ app.post('/login', async (req, res) => {
         });
 
         if (!user) {
-            return res.status(200).send({ status: 'Error', data: 'Account not found. Please check your email or username.' });
+            // Same message as a wrong password to avoid account enumeration
+            await bcrypt.compare(trimmedPassword, DUMMY_HASH);
+            return res.status(200).send({ status: 'Error', data: 'Incorrect login ID or password.' });
         }
 
         const isMatch = await bcrypt.compare(trimmedPassword, user.password);
 
         if (!isMatch) {
-            return res.status(200).send({ status: 'Error', data: 'Incorrect password. Please try again.' });
+            return res.status(200).send({ status: 'Error', data: 'Incorrect login ID or password.' });
         }
         const token = jwt.sign(
             { email: user.email, userName: user.userName },
             jwt_secret_key,
-            { expiresIn: '7d' }
+            { expiresIn: '7d', algorithm: 'HS256' }
         );
         res.status(200).send({ status: 'Success', data: token });
 
@@ -245,7 +286,7 @@ app.post('/user-data', authenticateToken, async (req, res) => {
         }
 
         // Return user data if found
-        return res.status(200).json({ status: 'Success', data: user });
+        return res.status(200).json({ status: 'Success', data: publicUser(user) });
     } catch (error) {
         // Handle unexpected errors
         console.error("Error while fetching user data:", error);
@@ -253,9 +294,12 @@ app.post('/user-data', authenticateToken, async (req, res) => {
     }
 });
 
-app.get('/user/:id', async (req, res) => {
+app.get('/user/:id', authenticateToken, async (req, res) => {
     try {
         const userId = req.params.id;
+        if (!isObjectId(userId)) {
+            return res.status(400).json({ message: 'Invalid user id' });
+        }
 
         // Find user by ID and select only the needed fields
         const user = await User.findById(userId).select('firstName userName lastName');
@@ -276,7 +320,7 @@ app.post('/add-book', authenticateToken, async (req, res) => {
     const { title, author, description, condition, isFetchedFromGoogle, isbn10, isbn13, bookThumbnail, images, categories, latitude, longitude } = req.body;
     const userId = req.userId;
 
-    if (!Array.isArray(images)) {
+    if (!Array.isArray(images) || images.length > 10) {
         return res.status(400).send({ status: 'Error', data: 'Images should be an array.' });
     }
 
@@ -287,8 +331,11 @@ app.post('/add-book', authenticateToken, async (req, res) => {
         for (const image of images) {
             if (image) {
                 // Extract base64 data
-                const base64Data = image.uri.split(';base64,').pop();
-                const imgFormat = image.uri.split(';')[0].split('/')[1];
+                const parsed = parseImageDataUri(image && image.uri);
+                if (!parsed) {
+                    return res.status(400).send({ status: 'Error', data: 'Invalid image.' });
+                }
+                const base64Data = parsed.data;
 
                 // Resize and compress image using sharp
                 const resizedImageBuffer = await sharp(Buffer.from(base64Data, 'base64'))
@@ -388,11 +435,20 @@ app.get('/user-books', authenticateToken, async (req, res) => {
     }
 });
 
-app.post("/update-return-status", async (req, res) => {
+// Returns true when the user owns the book or has an unhook request for it
+async function isBookParticipant(bookId, userId) {
+    const book = await Book.findById(bookId);
+    if (!book) return { book: null, allowed: false };
+    if (String(book.owner) === String(userId)) return { book, allowed: true, isOwner: true };
+    const request = await UnhookRequest.findOne({ book: book._id, requester: userId });
+    return { book, allowed: !!request, isOwner: false };
+}
+
+app.post("/update-return-status", authenticateToken, async (req, res) => {
     const { bookId, returnStatus } = req.body;
 
     // Validate the request body
-    if (!bookId || !returnStatus) {
+    if (!isObjectId(bookId) || typeof returnStatus !== 'string') {
         return res.status(400).json({ message: "bookId and returnStatus are required" });
     }
 
@@ -402,11 +458,13 @@ app.post("/update-return-status", async (req, res) => {
     }
 
     try {
-        // Find the book by ID and update the returnStatus
-        const book = await Book.findById(bookId);
+        const { book, allowed } = await isBookParticipant(bookId, req.userId);
 
         if (!book) {
             return res.status(404).json({ message: "Book not found" });
+        }
+        if (!allowed) {
+            return res.status(403).json({ message: "Not allowed" });
         }
 
         // Update the returnStatus field
@@ -452,36 +510,46 @@ app.post('/hooked-books', authenticateToken, async (req, res) => {
             data: booksWithRequestCounts,
         });
     } catch (error) {
-        console.error("Token verification error:", error);
-        res.status(401).send({ status: 'Error', data: 'Invalid or expired token.' });
+        console.error("Hooked books error:", error);
+        res.status(500).send({ status: 'Error', data: 'Internal server error' });
     }
 });
 
 
 
-app.post('/unhook-request', async (req, res) => {
-    const { bookId, requesterId, ownerId } = req.body;
+app.post('/unhook-request', authenticateToken, async (req, res) => {
+    const { bookId } = req.body;
+    if (!isObjectId(bookId)) {
+        return res.status(400).json({ message: 'Invalid book id.' });
+    }
     try {
-        const unhookRequest = new UnhookRequest({
-            book: bookId,
-            requester: requesterId,
-            owner: ownerId
-        });
-
-        await unhookRequest.save();
         const book = await Book.findById(bookId);
-        if (book) {
-            // Set the returnStatus to 'requested' when a new request is made
-            book.returnStatus = 'none';
-
-            // Initialize returnConfirmation to indicate both parties have not confirmed
-            book.returnConfirmation = {
-                requesterConfirmed: false,
-                ownerConfirmed: false
-            };
-
-            await book.save();
+        if (!book) {
+            return res.status(404).json({ message: 'Book not found.' });
         }
+        // Requester is always the authenticated user; owner comes from the book
+        if (String(book.owner) === String(req.userId)) {
+            return res.status(400).json({ message: 'You cannot request your own book.' });
+        }
+        const existing = await UnhookRequest.findOne({ book: book._id, requester: req.userId, status: 'pending' });
+        if (existing) {
+            return res.status(400).json({ message: 'You already have a pending request for this book.' });
+        }
+
+        const unhookRequest = new UnhookRequest({
+            book: book._id,
+            requester: req.userId,
+            owner: book.owner
+        });
+        await unhookRequest.save();
+
+        book.returnStatus = 'none';
+        book.returnConfirmation = {
+            requesterConfirmed: false,
+            ownerConfirmed: false
+        };
+        await book.save();
+
         res.status(201).json({ message: 'Unhook request sent successfully.' });
     } catch (error) {
         console.error('Error creating unhook request:', error);
@@ -489,65 +557,53 @@ app.post('/unhook-request', async (req, res) => {
     }
 });
 
-app.get('/request-status', async (req, res) => {
-    const { bookId, userId } = req.query;
+app.get('/request-status', authenticateToken, async (req, res) => {
+    const { bookId } = req.query;
+    if (!isObjectId(bookId)) {
+        return res.status(400).json({ error: 'Invalid book id' });
+    }
 
     try {
-        const unhookRequest = await UnhookRequest.findOne({ book: bookId, requester: userId, status: 'pending' });
-        if (unhookRequest) {
-            return res.status(200).json({ isPending: true });
-        } else {
-            return res.status(200).json({ isPending: false });
-        }
+        const unhookRequest = await UnhookRequest.findOne({ book: bookId, requester: req.userId, status: 'pending' });
+        return res.status(200).json({ isPending: !!unhookRequest });
     } catch (error) {
         console.error('Error checking request status:', error);
         return res.status(500).json({ error: 'Server error' });
     }
 });
 
-app.get('/book-requests', async (req, res) => {
+// Only the book owner may list requests for a book
+async function listRequestsForOwner(req, res, status, dateField, outField) {
     try {
         const { bookId } = req.query;
+        if (!isObjectId(bookId)) {
+            return res.status(400).json({ message: 'Invalid book id' });
+        }
+        const book = await Book.findById(bookId);
+        if (!book || String(book.owner) !== String(req.userId)) {
+            return res.status(403).json({ message: 'Not allowed' });
+        }
 
-        // Fetching the unhook requests along with the requester and formatting the createdAt date
-        const requests = await UnhookRequest.find({ book: bookId, status: 'pending' })
-            .populate('requester', 'userName profileImage') // Populating both userName and profileImage from the requester
-            .lean(); // Converts Mongoose documents to plain JavaScript objects
+        const requests = await UnhookRequest.find({ book: bookId, status })
+            .populate('requester', 'userName profileImage')
+            .lean();
 
-        // Formatting the createdAt date and attaching the formatted date to the response
         requests.forEach(request => {
-            request.formattedCreatedAt = new Date(request.createdAt).toLocaleString();
+            request[outField] = new Date(request[dateField]).toLocaleString();
         });
 
-        // Sending the formatted response
         res.json({ requesters: requests });
     } catch (error) {
         console.error('Error fetching book requesters:', error);
         res.status(500).json({ message: 'Internal server error' });
     }
-});
+}
 
-app.get('/book-requests-accepted', async (req, res) => {
-    try {
-        const { bookId } = req.query;
+app.get('/book-requests', authenticateToken, (req, res) =>
+    listRequestsForOwner(req, res, 'pending', 'createdAt', 'formattedCreatedAt'));
 
-        // Fetching the unhook requests along with the requester and formatting the createdAt date
-        const requests = await UnhookRequest.find({ book: bookId, status: 'accepted' })
-            .populate('requester', 'userName profileImage') // Populating both userName and profileImage from the requester
-            .lean(); // Converts Mongoose documents to plain JavaScript objects
-
-        // Formatting the createdAt date and attaching the formatted date to the response
-        requests.forEach(request => {
-            request.formattedunHookedAt = new Date(request.unHookedAt).toLocaleString();
-        });
-
-        // Sending the formatted response
-        res.json({ requesters: requests });
-    } catch (error) {
-        console.error('Error fetching book requesters:', error);
-        res.status(500).json({ message: 'Internal server error' });
-    }
-});
+app.get('/book-requests-accepted', authenticateToken, (req, res) =>
+    listRequestsForOwner(req, res, 'accepted', 'unHookedAt', 'formattedunHookedAt'));
 
 app.get('/user-unhooks', authenticateToken, async (req, res) => {
     const userId = req.userId;
@@ -569,15 +625,23 @@ app.get('/user-unhooks', authenticateToken, async (req, res) => {
     }
 });
 
-app.post('/delete-unhook-request', async (req, res) => {
-    const { requestId } = req.body; // Get requestId from the request body
+app.post('/delete-unhook-request', authenticateToken, async (req, res) => {
+    const { requestId } = req.body;
+    if (!isObjectId(requestId)) {
+        return res.status(400).json({ message: 'Request ID is required.' });
+    }
     try {
-        const unhookRequest = await UnhookRequest.findByIdAndDelete(requestId); // Use requestId here
+        const unhookRequest = await UnhookRequest.findById(requestId);
 
         if (!unhookRequest) {
             return res.status(404).json({ message: 'Unhook request not found.' });
         }
+        const uid = String(req.userId);
+        if (String(unhookRequest.requester) !== uid && String(unhookRequest.owner) !== uid) {
+            return res.status(403).json({ message: 'Not allowed' });
+        }
 
+        await unhookRequest.deleteOne();
         res.status(200).json({ message: 'Unhook request deleted successfully.' });
     } catch (error) {
         console.error('Error deleting unhook request:', error);
@@ -585,49 +649,10 @@ app.post('/delete-unhook-request', async (req, res) => {
     }
 });
 
-app.post('/accept-unhook-request', async (req, res) => {
+app.post('/accept-unhook-request', authenticateToken, async (req, res) => {
     const { requestId } = req.body;
 
-    if (!requestId) {
-        return res.status(400).json({ message: 'Request ID is required.' });
-    }
-
-    try {
-        const unhookRequest = await UnhookRequest.findById(requestId).populate('book');
-
-        if (!unhookRequest) {
-            return res.status(404).json({ message: 'Unhook request not found.' });
-        }
-
-        if (unhookRequest.status !== 'pending') {
-            return res.status(400).json({ message: 'This request has already been processed.' });
-        }
-
-        // Update unhook request status and unHookedAt date
-        unhookRequest.status = 'accepted';
-        unhookRequest.unHookedAt = new Date();
-        await unhookRequest.save();
-
-        // Find and update the book's hook status
-        const book = await Book.findById(unhookRequest.book._id);
-        if (book) {
-            book.HookStatus = 'unhooked';
-            await book.save();
-        } else {
-            return res.status(404).json({ message: 'Book not found.' });
-        }
-
-        res.status(200).json({ message: 'Unhook request accepted and book status updated to unhooked.' });
-    } catch (error) {
-        console.error('Error accepting unhook request:', error);
-        res.status(500).json({ message: 'Failed to accept unhook request and update book status.' });
-    }
-});
-
-app.post('/delete-unhook-request', async (req, res) => {
-    const { requestId } = req.body;
-
-    if (!requestId) {
+    if (!isObjectId(requestId)) {
         return res.status(400).json({ message: 'Request ID is required.' });
     }
 
@@ -637,33 +662,50 @@ app.post('/delete-unhook-request', async (req, res) => {
         if (!unhookRequest) {
             return res.status(404).json({ message: 'Unhook request not found.' });
         }
-
-        // Check if the request status is already processed
+        if (String(unhookRequest.owner) !== String(req.userId)) {
+            return res.status(403).json({ message: 'Only the book owner can accept this request.' });
+        }
         if (unhookRequest.status !== 'pending') {
-            return res.status(400).json({ message: 'This request has already been processed and cannot be deleted.' });
+            return res.status(400).json({ message: 'This request has already been processed.' });
         }
 
-        // Delete the unhook request
-        await unhookRequest.deleteOne();
+        const book = await Book.findById(unhookRequest.book);
+        if (!book) {
+            return res.status(404).json({ message: 'Book not found.' });
+        }
 
-        res.status(200).json({ message: 'Unhook request deleted successfully.' });
+        unhookRequest.status = 'accepted';
+        unhookRequest.unHookedAt = new Date();
+        await unhookRequest.save();
+
+        book.HookStatus = 'unhooked';
+        await book.save();
+
+        res.status(200).json({ message: 'Unhook request accepted and book status updated to unhooked.' });
     } catch (error) {
-        console.error('Error deleting unhook request:', error);
-        res.status(500).json({ message: 'Failed to delete unhook request.' });
+        console.error('Error accepting unhook request:', error);
+        res.status(500).json({ message: 'Failed to accept unhook request and update book status.' });
     }
 });
 
-app.post('/confirm-return-status', async (req, res) => {
+app.post('/confirm-return-status', authenticateToken, async (req, res) => {
     const { bookId, returnStatus, requesterConfirmed } = req.body;
+    if (!isObjectId(bookId) || !['requested', 'accepted', 'confirmed'].includes(returnStatus)) {
+        return res.status(400).json({ message: 'Invalid input' });
+    }
     try {
-        // Find the book and update the return status and requester confirmation
+        // Only the borrower (accepted requester) may confirm the return
+        const accepted = await UnhookRequest.findOne({ book: bookId, requester: req.userId, status: 'accepted' });
+        if (!accepted) {
+            return res.status(403).json({ message: 'Not allowed' });
+        }
         const book = await Book.findByIdAndUpdate(
             bookId,
             {
                 returnStatus: returnStatus,
-                'returnConfirmation.requesterConfirmed': requesterConfirmed, // Set requesterConfirmed to true
+                'returnConfirmation.requesterConfirmed': requesterConfirmed === true,
             },
-            { new: true } // Return the updated book
+            { new: true }
         );
 
         if (!book) {
@@ -677,26 +719,33 @@ app.post('/confirm-return-status', async (req, res) => {
     }
 });
 
-app.post('/confirm-receive-return-status', async (req, res) => {
+app.post('/confirm-receive-return-status', authenticateToken, async (req, res) => {
     const { bookId, returnStatus, ownerConfirmed, requestId } = req.body;
+    if (!isObjectId(bookId) || !isObjectId(requestId) || !['requested', 'accepted', 'confirmed'].includes(returnStatus)) {
+        return res.status(400).json({ message: 'Invalid input' });
+    }
     try {
-        // Find the book and update the return status and requester confirmation
-        const request = await UnhookRequest.findByIdAndUpdate(requestId, {
-            status: 'returned'
-        })
+        // Only the book owner may confirm receiving it back
+        const existing = await Book.findById(bookId);
+        if (!existing) {
+            return res.status(404).json({ message: 'Book not found' });
+        }
+        if (String(existing.owner) !== String(req.userId)) {
+            return res.status(403).json({ message: 'Not allowed' });
+        }
+        await UnhookRequest.findOneAndUpdate(
+            { _id: requestId, book: bookId, owner: req.userId },
+            { status: 'returned' }
+        );
         const book = await Book.findByIdAndUpdate(
             bookId,
             {
                 returnStatus: returnStatus,
                 HookStatus: 'hooked',
-                'returnConfirmation.ownerConfirmed': ownerConfirmed, // Set requesterConfirmed to true
+                'returnConfirmation.ownerConfirmed': ownerConfirmed === true,
             },
-            { new: true } // Return the updated book
+            { new: true }
         );
-
-        if (!book) {
-            return res.status(404).json({ message: 'Book not found' });
-        }
 
         res.status(200).json(book);
     } catch (error) {
@@ -866,7 +915,7 @@ function getLevenshteinDistance(a, b) {
 
 app.get('/find-users', authenticateToken, async (req, res) => {
     const userId = req.userId; // Get the current user's ID
-    const searchQuery = req.query.search || ''; // Get the search query from the request
+    const searchQuery = asString(req.query.search).slice(0, 50); // Strings only, bounded length
 
     if (!searchQuery.trim()) {
         return res.json([]); // Return empty if the query is empty
@@ -886,9 +935,9 @@ app.get('/find-users', authenticateToken, async (req, res) => {
 
         const matchedUsers = users.filter(user => {
             // Check the distance between the search query and each field (firstName, lastName, userName)
-            const distanceFirstName = getLevenshteinDistance(normalizedQuery, user.firstName.toLowerCase());
-            const distanceLastName = getLevenshteinDistance(normalizedQuery, user.lastName.toLowerCase());
-            const distanceUserName = getLevenshteinDistance(normalizedQuery, user.userName.toLowerCase());
+            const distanceFirstName = getLevenshteinDistance(normalizedQuery, (user.firstName || '').toLowerCase());
+            const distanceLastName = getLevenshteinDistance(normalizedQuery, (user.lastName || '').toLowerCase());
+            const distanceUserName = getLevenshteinDistance(normalizedQuery, (user.userName || '').toLowerCase());
 
             // If any of the distances are below the threshold, consider the user a match
             return (
@@ -905,8 +954,8 @@ app.get('/find-users', authenticateToken, async (req, res) => {
     }
 });
 
-app.get("/my-buddies", async (req, res) => {
-    const { userId } = req.query;
+app.get("/my-buddies", authenticateToken, async (req, res) => {
+    const userId = req.userId; // Always the authenticated user's own buddies
 
     try {
         const user = await User.findById(userId).populate({
@@ -928,11 +977,11 @@ app.get("/my-buddies", async (req, res) => {
 
 
 
-app.post('/buddy-hooked-books', async (req, res) => {
+app.post('/buddy-hooked-books', authenticateToken, async (req, res) => {
     const { userId } = req.body;
 
     // Validate userId
-    if (!userId) {
+    if (!isObjectId(userId)) {
         return res.status(400).send({
             status: 'Error',
             data: 'userId is required.'
@@ -982,11 +1031,11 @@ app.post('/buddy-hooked-books', async (req, res) => {
 });
 
 app.post('/send-buddy-request', authenticateToken, async (req, res) => {
-    const senderId = req.userId; // Extract sender ID from token
+    const senderId = String(req.userId); // Extract sender ID from token
     const { recipientId } = req.body; // Extract recipient ID from request body
 
     // Validate IDs
-    if (!mongoose.Types.ObjectId.isValid(senderId) || !mongoose.Types.ObjectId.isValid(recipientId)) {
+    if (!isObjectId(senderId) || !isObjectId(recipientId)) {
         return res.status(400).json({ message: 'Invalid user IDs provided' });
     }
 
@@ -1055,10 +1104,10 @@ app.post('/send-buddy-request', authenticateToken, async (req, res) => {
 
 app.post('/check-buddy-request-status', authenticateToken, async (req, res) => {
     const { userId } = req.body; // The ID of the user to check against
-    const senderId = req.userId; // The ID of the current authenticated user
+    const senderId = String(req.userId); // The ID of the current authenticated user
 
     // Validate IDs
-    if (!mongoose.Types.ObjectId.isValid(userId) || !mongoose.Types.ObjectId.isValid(senderId)) {
+    if (!isObjectId(userId) || !isObjectId(senderId)) {
         return res.status(400).json({ message: 'Invalid user IDs provided' });
     }
 
@@ -1069,10 +1118,10 @@ app.post('/check-buddy-request-status', authenticateToken, async (req, res) => {
     try {
         const sender = await User.findById(senderId);
         const recipient = await User.findById(userId);
-        const buddiesLength = recipient.buddies.length;
         if (!sender || !recipient) {
             return res.status(404).json({ message: 'User not found' });
         }
+        const buddiesLength = recipient.buddies.length;
 
         // Check if there is a pending request sent by the current user
         const sentRequest = sender.buddyRequests.find(
@@ -1083,7 +1132,7 @@ app.post('/check-buddy-request-status', authenticateToken, async (req, res) => {
         const receivedRequest = sender.buddyRequests.find(
             (request) => request.userId.toString() === userId && request.status === 'pending' && request.direction === 'received'
         );
-        const isFriend = sender.buddies.includes(userId) && recipient.buddies.includes(senderId);
+        const isFriend = sender.buddies.some(b => String(b) === userId) && recipient.buddies.some(b => String(b) === senderId);
 
         // If they are already friends, return the appropriate status
         if (isFriend) {
@@ -1106,11 +1155,11 @@ app.post('/check-buddy-request-status', authenticateToken, async (req, res) => {
 
 
 app.delete('/delete-buddy-request', authenticateToken, async (req, res) => {
-    const userId = req.userId; // Extract user ID from token
+    const userId = String(req.userId); // Extract user ID from token
     const { recipientId } = req.body; // Extract recipient ID from request body
 
     // Validate IDs
-    if (!mongoose.Types.ObjectId.isValid(userId) || !mongoose.Types.ObjectId.isValid(recipientId)) {
+    if (!isObjectId(userId) || !isObjectId(recipientId)) {
         return res.status(400).json({ message: 'Invalid user IDs provided' });
     }
 
@@ -1154,10 +1203,10 @@ app.delete('/delete-buddy-request', authenticateToken, async (req, res) => {
 
 app.post('/accept-buddy-request', authenticateToken, async (req, res) => {
     const { userId } = req.body; // ID of the user whose buddy request is being accepted
-    const senderId = req.userId; // ID of the authenticated user (sender)
+    const senderId = String(req.userId); // ID of the authenticated user (sender)
 
     // Validate the user IDs
-    if (!mongoose.Types.ObjectId.isValid(userId) || !mongoose.Types.ObjectId.isValid(senderId)) {
+    if (!isObjectId(userId) || !isObjectId(senderId)) {
         return res.status(400).json({ message: 'Invalid user IDs provided' });
     }
 
@@ -1221,8 +1270,11 @@ app.post('/accept-buddy-request', authenticateToken, async (req, res) => {
 
 
 
-app.post('/get-buddy-trackbooks', async (req, res) => {
+app.post('/get-buddy-trackbooks', authenticateToken, async (req, res) => {
     const { userId } = req.body;
+    if (!isObjectId(userId)) {
+        return res.status(400).send({ status: 'Error', data: 'Invalid user id' });
+    }
 
     try {
         // Query for books owned by the user and marked as public
@@ -1265,10 +1317,32 @@ app.get('/get-users-requests', authenticateToken, async (req, res) => {
 const server = http.createServer(app);
 const io = new Server(server, {
     cors: {
-        origin: "*",
-        methods: ["GET", "POST", "DELETE"],
+        origin: allowedOrigins,
+        methods: ["GET", "POST"],
     },
 });
+
+// Require a valid JWT to open a socket connection
+io.use(async (socket, next) => {
+    try {
+        const token = socket.handshake.auth && socket.handshake.auth.token;
+        if (typeof token !== 'string') return next(new Error('Authentication required'));
+        const payload = jwt.verify(token, jwt_secret_key, { algorithms: ['HS256'] });
+        const user = await User.findOne({ email: payload.email, userName: payload.userName }).select('_id');
+        if (!user) return next(new Error('Authentication required'));
+        socket.userId = String(user._id);
+        next();
+    } catch (e) {
+        next(new Error('Authentication required'));
+    }
+});
+
+async function isChatParticipant(chatId, userId) {
+    if (!isObjectId(chatId)) return null;
+    const chat = await Chat.findById(chatId);
+    if (!chat || !chat.participants.some(p => String(p) === String(userId))) return null;
+    return chat;
+}
 // Socket.io connection for real-time communication
 
 
@@ -1276,83 +1350,62 @@ server.listen(5001, '0.0.0.0', () => {
     console.log("Server with Socket.io running on port 5001");
 });
 io.on("connection", (socket) => {
-    console.log("User connected:", socket.id);
-
-    socket.on("join_chat", (chatId) => {
-        socket.join(chatId);
-        console.log(`User joined chat: ${chatId}`);
+    socket.on("join_chat", async (chatId) => {
+        try {
+            if (await isChatParticipant(chatId, socket.userId)) {
+                socket.join(chatId);
+            }
+        } catch (e) {
+            console.error('join_chat error:', e);
+        }
     });
 
+    // Only relay typing events for rooms this socket has joined
     socket.on('typing', (data) => {
-        if (data.chatId) {
-            socket.to(data.chatId).emit('typing', data); // Emit to everyone except the sender
-        } else {
-            console.log('No chatId provided in typing event');
+        if (data && typeof data.chatId === 'string' && socket.rooms.has(data.chatId)) {
+            socket.to(data.chatId).emit('typing', { chatId: data.chatId, userName: asString(data.userName).slice(0, 50) });
         }
     });
 
-    // Emit 'stop_typing' event to others in the chat
     socket.on('stop_typing', (data) => {
-        if (data.chatId) {
-            socket.to(data.chatId).emit('stop_typing', data); // Emit to everyone except the sender
-        } else {
-            console.log('No chatId provided in stop_typing event');
+        if (data && typeof data.chatId === 'string' && socket.rooms.has(data.chatId)) {
+            socket.to(data.chatId).emit('stop_typing', { chatId: data.chatId, userName: asString(data.userName).slice(0, 50) });
         }
     });
-
-    // socket.on("send_message", (data) => {
-    //     io.to(data.chatId).emit("receive_message", data);
-    //     console.log("Message sent:", data);
-    // });
 
     socket.on("read_receipt", async (data) => {
-        const { chatId, messageId, userId } = data;
+        const { chatId, messageId } = data || {};
+        const userId = socket.userId; // Never trust a client-supplied user id
         try {
-            // Find the chat and the specific message
-            const chat = await Chat.findById(chatId);
-
+            const chat = await isChatParticipant(chatId, userId);
             if (!chat) {
                 return socket.emit("error", { message: "Chat not found" });
             }
 
-            const message = chat.messages.id(messageId);
+            const message = isObjectId(messageId) ? chat.messages.id(messageId) : null;
             if (!message) {
                 return socket.emit("error", { message: "Message not found" });
             }
 
-            // Check if the message is already read
-            if (message.isRead) {
+            // Participants can only mark messages sent by others as read
+            if (String(message.sender) === userId || message.isRead) {
                 return;
             }
 
-            // Mark the message as read
             message.isRead = true;
+            chat.unreadCount.set(userId, 0);
             await chat.save();
 
-            // Decrement the unread count for the user who read the message
-            const currentUnreadCount = chat.unreadCount.get(userId) || 0;
-            if (currentUnreadCount > 0) {
-                chat.unreadCount.set(userId, 0);
-                await chat.save();
-            }
-
-            // Emit the read receipt to all participants in the chat
             io.to(chatId).emit("message_read", {
                 messageId,
-                userId,  // Sender of the read receipt
+                userId,
                 isRead: true,
                 updatedAt: message.updatedAt,
             });
-
-            console.log(`Message ${messageId} marked as read by ${userId}`);
         } catch (error) {
             console.error("Error marking message as read:", error);
             socket.emit("error", { message: "Failed to update read receipt" });
         }
-    });
-
-    socket.on("disconnect", () => {
-        console.log("User disconnected:", socket.id);
     });
 });
 
@@ -1378,6 +1431,9 @@ app.get('/chat-api/chats', authenticateToken, async (req, res) => {
 
 app.get('/chat-api/chats/:chatId', authenticateToken, async (req, res) => {
     try {
+        if (!(await isChatParticipant(req.params.chatId, req.userId))) {
+            return res.status(404).json({ error: 'Chat not found' });
+        }
         const chat = await Chat.findById(req.params.chatId)
             .populate('participants', '_id')
             .populate({
@@ -1411,8 +1467,15 @@ app.get('/chat-api/chats/:chatId', authenticateToken, async (req, res) => {
 app.post('/chat-api/chats/:chatId/messages', authenticateToken, async (req, res) => {
     try {
         const { chatId } = req.params;
-        const { text } = req.body;
+        const text = asString(req.body.text).trim();
         const sender = req.userId; // Current user's ID from the token
+
+        if (!isObjectId(chatId)) {
+            return res.status(400).send({ message: 'Invalid chat id.' });
+        }
+        if (!text || text.length > 5000) {
+            return res.status(400).send({ message: 'Message text must be 1-5000 characters.' });
+        }
 
         // Find the chat by its ID
         const chat = await Chat.findById(chatId);
@@ -1421,7 +1484,7 @@ app.post('/chat-api/chats/:chatId/messages', authenticateToken, async (req, res)
             return res.status(404).send({ message: 'Chat not found.' });
         }
 
-        if (!chat.participants.includes(sender)) {
+        if (!chat.participants.some(p => String(p) === String(sender))) {
             return res.status(403).send({ message: 'You are not a participant in this chat.' });
         }
 
@@ -1484,14 +1547,21 @@ app.get('/user-api/current', authenticateToken, async (req, res) => {
 });
 
 app.get('/chat-api/get-chats/:userId', authenticateToken, async (req, res) => {
-    const currentUserId = req.userId;  // Get the authenticated user ID from the token
+    const currentUserId = String(req.userId);  // Get the authenticated user ID from the token
     const otherUserId = req.params.userId;  // Get the other user's ID from the URL params
 
+    if (!isObjectId(otherUserId)) {
+        return res.status(400).json({ error: 'Invalid user id.' });
+    }
     if (currentUserId === otherUserId) {
         return res.status(400).json({ error: "You can't chat with yourself." });
     }
 
     try {
+        if (!(await User.exists({ _id: otherUserId }))) {
+            return res.status(404).json({ error: 'User not found.' });
+        }
+
         // Check if a chat already exists between the two users
         let chat = await Chat.findOne({
             participants: { $all: [currentUserId, otherUserId] },  // Match both users in the participants array
@@ -1531,19 +1601,18 @@ app.delete('/chats/:chatId/messages/:messageId', authenticateToken, async (req, 
 
     try {
         // Find the chat and the message
-        const chat = await Chat.findById(chatId);
+        const chat = await isChatParticipant(chatId, userId);
         if (!chat) {
             return res.status(404).json({ message: 'Chat not found' });
         }
-        // Find the message within the chat
         const message = chat.messages.id(messageId);
-
-
-
-        await message.deleteOne();
-        if (message.sender.toString() !== userId.toString()) {
+        if (!message) {
+            return res.status(404).json({ message: 'Message not found' });
+        }
+        if (String(message.sender) !== String(userId)) {
             return res.status(403).json({ message: 'You can only delete your own messages' });
         }
+        await message.deleteOne();
         if (chat.messages.length === 0) {
             // No messages left, clear the lastMessage field
             chat.lastMessage = {};
